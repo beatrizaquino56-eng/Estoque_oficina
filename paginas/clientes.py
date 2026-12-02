@@ -1,39 +1,22 @@
-import streamlit as st
+import os
+import sys
 import pandas as pd
-import re
-from supabase import create_client, Client
+import streamlit as st
 
-# ==========================================
-# 🔌 CONEXÃO COM SUPABASE
-# ==========================================
-url = st.secrets["supabase_url"]
-key = st.secrets["supabase_key"]
-supabase: Client = create_client(url, key)
+RAIZ_PROJETO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if RAIZ_PROJETO not in sys.path:
+    sys.path.insert(0, RAIZ_PROJETO)
 
+from utils_oficina import (
+    apenas_digitos,
+    formatar_documento,
+    formatar_moeda_br,
+    formatar_telefone,
+    obter_supabase,
+    texto_seguro,
+)
 
-# ==========================================
-# 🛠️ FUNÇÕES DE FORMATAÇÃO (CPF/CNPJ/TEL)
-# ==========================================
-def apenas_digitos(valor):
-    return re.sub(r"\D", "", str(valor or ""))
-
-
-def formatar_documento(valor):
-    dig = apenas_digitos(valor)
-    if len(dig) == 11:
-        return f"{dig[:3]}.{dig[3:6]}.{dig[6:9]}-{dig[9:]}"
-    elif len(dig) == 14:
-        return f"{dig[:2]}.{dig[2:5]}.{dig[5:8]}/{dig[8:12]}-{dig[12:]}"
-    return (valor or "").strip()
-
-
-def formatar_telefone(num):
-    dig = apenas_digitos(num)
-    if len(dig) == 11:
-        return f"({dig[:2]}) {dig[2:7]}-{dig[7:]}"
-    elif len(dig) == 10:
-        return f"({dig[:2]}) {dig[2:6]}-{dig[6:]}"
-    return (num or "").strip()
+supabase = obter_supabase()
 
 
 def buscar_clientes_cadastrados():
@@ -76,7 +59,7 @@ with aba_cad:
     if usar_existente and clientes_db:
         opcoes_map = {}
         for c in clientes_db:
-            nome_c = c.get("nome_cliente") or "Sem Nome"
+            nome_c = texto_seguro(c.get("nome_cliente")) or "Sem Nome"
             doc_c = formatar_documento(c.get("documento") or c.get("cpf") or "")
             chave = f"{nome_c} — {doc_c}" if doc_c else f"{nome_c} (ID #{c.get('id')})"
             if chave not in opcoes_map:
@@ -92,7 +75,7 @@ with aba_cad:
 
         if st.session_state.ultimo_cli_base_id != base_id:
             st.session_state.ultimo_cli_base_id = base_id
-            st.session_state["cad_nome_cli"] = cli_base.get("nome_cliente") or ""
+            st.session_state["cad_nome_cli"] = texto_seguro(cli_base.get("nome_cliente"))
             st.session_state["cad_doc_cli"] = formatar_documento(
                 cli_base.get("documento") or cli_base.get("cpf") or ""
             )
@@ -134,7 +117,7 @@ with aba_cad:
                 placeholder="Ex: ABC1D23",
                 key="cad_placa_cli",
             )
-            placa = placa_input.upper().strip()
+            placa = texto_seguro(placa_input).upper()
             modelo_cambio = ""
         else:
             modelo_cambio = st.text_input(
@@ -142,7 +125,7 @@ with aba_cad:
                 placeholder="Ex: AL4 / 09G / ZF 8HP",
                 key="cad_cambio_cli",
             )
-            veiculo = f"Câmbio: {modelo_cambio}".strip() if modelo_cambio.strip() else ""
+            veiculo = f"Câmbio: {texto_seguro(modelo_cambio)}" if texto_seguro(modelo_cambio) else ""
             placa = ""
 
     with col2:
@@ -181,11 +164,12 @@ with aba_cad:
 
     if st.button("💾 Gravar Entrada", key="btn_gravar_entrada"):
         dig_doc = apenas_digitos(doc_input)
-        campo_principal_ok = (
-            bool(veiculo.strip()) if tipo_entrada == "Carro" else bool(modelo_cambio.strip())
-        )
+        nome_limpo = texto_seguro(nome_cliente)
+        veiculo_limpo = texto_seguro(veiculo)
+        cambio_limpo = texto_seguro(modelo_cambio)
+        campo_principal_ok = bool(veiculo_limpo) if tipo_entrada == "Carro" else bool(cambio_limpo)
 
-        if not nome_cliente.strip() or dig_doc == "" or not campo_principal_ok:
+        if not nome_limpo or dig_doc == "" or not campo_principal_ok:
             st.error(
                 "Preencha os campos obrigatórios: Nome ou Razão Social, CPF/CNPJ e Veículo ou Modelo do Câmbio."
             )
@@ -193,41 +177,41 @@ with aba_cad:
             st.error("Informe um CPF válido (11 dígitos) ou CNPJ válido (14 dígitos).")
         else:
             registro = {
-                "nome_cliente": nome_cliente.strip(),
+                "nome_cliente": nome_limpo,
                 "cpf": doc_formatado,
                 "documento": doc_formatado,
                 "tipo_entrada": tipo_entrada,
-                "modelo_cambio": modelo_cambio.strip() if modelo_cambio.strip() else None,
-                "veiculo": veiculo.strip(),
+                "modelo_cambio": cambio_limpo or None,
+                "veiculo": veiculo_limpo,
                 "placa": placa if tipo_entrada == "Carro" and placa else None,
                 "telefone": telefone,
                 "data_chegada": str(data_chegada),
                 "data_prevista_entrega": str(data_prevista),
                 "custo_previsto_reparo": float(custo_previsto),
-                "defeito": defeito.strip(),
+                "defeito": texto_seguro(defeito),
                 "status": "Aguardando Diagnóstico",
             }
 
             try:
                 supabase.table("clientes").insert(registro).execute()
-                st.success(f"✔️ Entrada de '{nome_cliente.strip()}' salva com sucesso!")
+                st.success(f"✔️ Entrada de '{nome_limpo}' salva com sucesso!")
                 st.rerun()
             except Exception:
                 registro_basico = {
-                    "nome_cliente": nome_cliente.strip(),
+                    "nome_cliente": nome_limpo,
                     "cpf": doc_formatado,
-                    "veiculo": veiculo.strip(),
+                    "veiculo": veiculo_limpo,
                     "placa": placa if tipo_entrada == "Carro" and placa else "SOMENTE CAMBIO",
                     "telefone": telefone,
                     "data_chegada": str(data_chegada),
                     "data_prevista_entrega": str(data_prevista),
                     "custo_previsto_reparo": float(custo_previsto),
-                    "defeito": defeito.strip(),
+                    "defeito": texto_seguro(defeito),
                     "status": "Aguardando Diagnóstico",
                 }
                 try:
                     supabase.table("clientes").insert(registro_basico).execute()
-                    st.success(f"✔️ Entrada de '{nome_cliente.strip()}' salva com sucesso!")
+                    st.success(f"✔️ Entrada de '{nome_limpo}' salva com sucesso!")
                     st.rerun()
                 except Exception as e2:
                     st.error(f"Erro ao salvar no Supabase: {e2}")
@@ -258,42 +242,42 @@ with aba_patio:
                     key="filtro_status_cli",
                 )
 
-            if busca:
-                termo = busca.strip()
+            termo = texto_seguro(busca)
+            if termo:
                 mask = (
                     df.get("nome_cliente", pd.Series(dtype=str))
-                    .astype(str)
+                    .apply(texto_seguro)
                     .str.contains(termo, case=False, na=False)
                     | df.get("cpf", pd.Series(dtype=str))
-                    .astype(str)
+                    .apply(texto_seguro)
                     .str.contains(termo, case=False, na=False)
                     | df.get("documento", pd.Series(dtype=str))
-                    .astype(str)
+                    .apply(texto_seguro)
                     .str.contains(termo, case=False, na=False)
                     | df.get("placa", pd.Series(dtype=str))
-                    .astype(str)
+                    .apply(texto_seguro)
                     .str.contains(termo, case=False, na=False)
                     | df.get("veiculo", pd.Series(dtype=str))
-                    .astype(str)
+                    .apply(texto_seguro)
                     .str.contains(termo, case=False, na=False)
                     | df.get("modelo_cambio", pd.Series(dtype=str))
-                    .astype(str)
+                    .apply(texto_seguro)
                     .str.contains(termo, case=False, na=False)
                 )
                 df = df[mask]
 
             if filtro_tipo != "Todos":
                 if "tipo_entrada" in df.columns:
-                    df = df[df["tipo_entrada"] == filtro_tipo]
+                    df = df[df["tipo_entrada"].apply(texto_seguro) == filtro_tipo]
                 elif filtro_tipo == "Somente Câmbio":
                     df = df[
                         df.get("veiculo", pd.Series(dtype=str))
-                        .astype(str)
+                        .apply(texto_seguro)
                         .str.startswith("Câmbio", na=False)
                     ]
 
             if filtro_status != "Todos" and "status" in df.columns:
-                df = df[df["status"] == filtro_status]
+                df = df[df["status"].apply(texto_seguro) == filtro_status]
 
             st.markdown("---")
             if df.empty:
@@ -301,13 +285,19 @@ with aba_patio:
             else:
                 for _, row in df.iterrows():
                     reg_id = row["id"]
-                    tipo_atual = row.get("tipo_entrada") or (
+                    nome_atual = texto_seguro(row.get("nome_cliente"))
+                    veiculo_atual = texto_seguro(row.get("veiculo"))
+                    placa_atual = texto_seguro(row.get("placa"))
+                    defeito_atual = texto_seguro(row.get("defeito"))
+
+                    tipo_atual = texto_seguro(row.get("tipo_entrada")) or (
                         "Somente Câmbio"
-                        if str(row.get("veiculo", "")).startswith("Câmbio")
+                        if veiculo_atual.startswith("Câmbio")
                         else "Carro"
                     )
                     doc_atual = formatar_documento(row.get("documento") or row.get("cpf") or "")
-                    status_atual = row.get("status") or "Aguardando Diagnóstico"
+                    tel_atual = formatar_telefone(row.get("telefone") or "")
+                    status_atual = texto_seguro(row.get("status")) or "Aguardando Diagnóstico"
                     cor_status = (
                         "🟡"
                         if status_atual == "Aguardando Diagnóstico"
@@ -318,7 +308,6 @@ with aba_patio:
                         else "🟢"
                     )
 
-                    # MODO EDIÇÃO
                     if st.session_state.id_editar_cliente == reg_id:
                         st.markdown(f"### ✏️ Editando Registro #{reg_id}")
                         with st.form(f"form_edit_cli_{reg_id}"):
@@ -329,25 +318,12 @@ with aba_patio:
                             )
                             ec1, ec2 = st.columns(2)
                             with ec1:
-                                ed_nome = st.text_input(
-                                    "Nome ou Razão Social",
-                                    value=row.get("nome_cliente", ""),
-                                )
-                                ed_doc = st.text_input(
-                                    "CPF ou CNPJ",
-                                    value=doc_atual,
-                                    max_chars=18,
-                                )
-                                ed_veiculo = st.text_input(
-                                    "Veículo / Modelo do Câmbio",
-                                    value=row.get("veiculo", ""),
-                                )
-                                ed_placa = st.text_input(
-                                    "Placa (apenas Carro)",
-                                    value=row.get("placa") or "",
-                                )
+                                ed_nome = st.text_input("Nome ou Razão Social", value=nome_atual)
+                                ed_doc = st.text_input("CPF ou CNPJ", value=doc_atual, max_chars=18)
+                                ed_veiculo = st.text_input("Veículo / Modelo do Câmbio", value=veiculo_atual)
+                                ed_placa = st.text_input("Placa (apenas Carro)", value=placa_atual)
                             with ec2:
-                                ed_tel = st.text_input("Telefone", value=row.get("telefone") or "")
+                                ed_tel = st.text_input("Telefone", value=tel_atual)
                                 ed_custo = st.number_input(
                                     "Custo Previsto (R$)",
                                     min_value=0.0,
@@ -365,26 +341,25 @@ with aba_patio:
                                     lista_st,
                                     index=lista_st.index(status_atual) if status_atual in lista_st else 0,
                                 )
-                            ed_defeito = st.text_area(
-                                "Defeito / Observações",
-                                value=row.get("defeito") or "",
-                            )
+                            ed_defeito = st.text_area("Defeito / Observações", value=defeito_atual)
 
                             sb1, sb2 = st.columns(2)
                             with sb1:
                                 if st.form_submit_button("💾 Salvar Alterações"):
                                     doc_fmt = formatar_documento(ed_doc)
+                                    veic_fmt = texto_seguro(ed_veiculo)
+                                    placa_fmt = texto_seguro(ed_placa).upper()
                                     payload_edit = {
-                                        "nome_cliente": ed_nome.strip(),
+                                        "nome_cliente": texto_seguro(ed_nome),
                                         "cpf": doc_fmt,
                                         "documento": doc_fmt,
                                         "tipo_entrada": ed_tipo,
-                                        "modelo_cambio": ed_veiculo.strip() if ed_tipo == "Somente Câmbio" else None,
-                                        "veiculo": ed_veiculo.strip(),
-                                        "placa": ed_placa.upper().strip() if ed_tipo == "Carro" and ed_placa else None,
+                                        "modelo_cambio": veic_fmt if ed_tipo == "Somente Câmbio" else None,
+                                        "veiculo": veic_fmt,
+                                        "placa": placa_fmt if ed_tipo == "Carro" and placa_fmt else None,
                                         "telefone": formatar_telefone(ed_tel),
                                         "custo_previsto_reparo": float(ed_custo),
-                                        "defeito": ed_defeito.strip(),
+                                        "defeito": texto_seguro(ed_defeito),
                                         "status": ed_status,
                                     }
                                     try:
@@ -404,26 +379,25 @@ with aba_patio:
                                     st.rerun()
                         st.markdown("---")
 
-                    # MODO VISUALIZAÇÃO
                     else:
-                        titulo_exp = f"{cor_status} [{tipo_atual}] {row.get('veiculo', '')}"
-                        if tipo_atual == "Carro" and row.get("placa"):
-                            titulo_exp += f" — Placa: {row.get('placa')}"
-                        titulo_exp += f" ({row.get('nome_cliente', '')})"
+                        titulo_exp = f"{cor_status} [{tipo_atual}] {veiculo_atual}"
+                        if tipo_atual == "Carro" and placa_atual:
+                            titulo_exp += f" — Placa: {placa_atual}"
+                        titulo_exp += f" ({nome_atual})"
 
                         with st.expander(titulo_exp, expanded=False):
                             st.markdown(
-                                f"**👤 Cliente / Razão Social:** {row.get('nome_cliente', '')} | "
+                                f"**👤 Cliente / Razão Social:** {nome_atual} | "
                                 f"**🆔 CPF/CNPJ:** `{doc_atual or 'Não informado'}` | "
-                                f"**📞 Tel:** {row.get('telefone') or 'Não informado'}"
+                                f"**📞 Tel:** {tel_atual or 'Não informado'}"
                             )
                             custo_val = float(row.get("custo_previsto_reparo") or 0.0)
                             st.markdown(
                                 f"**🔧 Tipo:** `{tipo_atual}` | "
-                                f"**💰 Custo Previsto:** `R$ {custo_val:.2f}` | "
+                                f"**💰 Custo Previsto:** `{formatar_moeda_br(custo_val)}` | "
                                 f"**📌 Status:** `{status_atual}`"
                             )
-                            st.markdown(f"**🛠️ Defeito / Observações:** {row.get('defeito') or 'Não informado'}")
+                            st.markdown(f"**🛠️ Defeito / Observações:** {defeito_atual or 'Não informado'}")
 
                             b1, b2, b3 = st.columns([1, 1, 4])
                             with b1:

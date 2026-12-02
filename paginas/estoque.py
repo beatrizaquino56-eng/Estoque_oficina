@@ -1,17 +1,16 @@
-import streamlit as st
+import os
+import sys
 import pandas as pd
-from supabase import create_client, Client
+import streamlit as st
 
-# ==========================================
-# 🔌 CONEXÃO COM SUPABASE
-# ==========================================
-url = st.secrets["supabase_url"]
-key = st.secrets["supabase_key"]
-supabase: Client = create_client(url, key)
+RAIZ_PROJETO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if RAIZ_PROJETO not in sys.path:
+    sys.path.insert(0, RAIZ_PROJETO)
 
-# ==========================================
-# 📍 OPÇÕES DE LOCALIZAÇÃO FÍSICA
-# ==========================================
+from utils_oficina import obter_supabase, texto_seguro
+
+supabase = obter_supabase()
+
 lista_prateleiras = [chr(i) for i in range(ord("A"), ord("T") + 1)]
 lista_fileiras = list(range(1, 10))
 
@@ -23,22 +22,16 @@ def badge_quantidade(qtd):
     qtd_int = int(qtd or 0)
     if qtd_int <= 0:
         return "🔴 Sem estoque (0 un)"
-    elif qtd_int <= 2:
+    if qtd_int <= 2:
         return f"🟠 Estoque baixo ({qtd_int} un)"
     return f"🟢 {qtd_int} un"
 
 
-# ==========================================
-# 🖥️ INTERFACE
-# ==========================================
 st.title("📦 Controle de Estoque")
 st.header("📋 Gerenciamento de Peças e Componentes")
 
 aba_consulta, aba_cadastro = st.tabs(["🔍 Consultar e Gerenciar", "➕ Cadastrar Nova Peça"])
 
-# ------------------------------------------
-# ABA 1: CONSULTAR, EDITAR E EXCLUIR
-# ------------------------------------------
 with aba_consulta:
     st.subheader("🔎 Painel Geral do Estoque")
 
@@ -74,27 +67,28 @@ with aba_consulta:
 
         if dados_estoque:
             df = pd.DataFrame(dados_estoque)
+            termo = texto_seguro(busca_nome)
 
-            if busca_nome:
-                termo = busca_nome.strip()
+            if termo:
                 mask = (
                     df.get("descricao", pd.Series(dtype=str))
-                    .astype(str)
+                    .apply(texto_seguro)
                     .str.contains(termo, case=False, na=False)
                     | df.get("codigo_original", pd.Series(dtype=str))
-                    .astype(str)
+                    .apply(texto_seguro)
                     .str.contains(termo, case=False, na=False)
                     | df.get("marca", pd.Series(dtype=str))
-                    .astype(str)
+                    .apply(texto_seguro)
                     .str.contains(termo, case=False, na=False)
                 )
                 df = df[mask]
 
             if filtro_prateleira != "Todas" and "Prateleira" in df.columns:
-                df = df[df["Prateleira"] == filtro_prateleira]
+                df = df[df["Prateleira"].apply(texto_seguro) == filtro_prateleira]
 
             if filtro_fileira != "Todas" and "Fileira" in df.columns:
-                df = df[df["Fileira"] == int(filtro_fileira)]
+                fil_serie = pd.to_numeric(df["Fileira"], errors="coerce")
+                df = df[fil_serie == int(filtro_fileira)]
 
             if "quantidade" in df.columns and filtro_saldo != "Todos":
                 qtd_serie = pd.to_numeric(df["quantidade"], errors="coerce").fillna(0).astype(int)
@@ -112,31 +106,28 @@ with aba_consulta:
                 for _, item in df.iterrows():
                     item_id = item["id"]
                     qtd_atual = int(item.get("quantidade") or 0)
+                    desc_atual = texto_seguro(item.get("descricao"))
 
-                    # MODO EDIÇÃO
                     if st.session_state.id_editar_estoque == item_id:
-                        st.markdown(f"#### 📝 Alterando Dados: {item.get('descricao', '')}")
+                        st.markdown(f"#### 📝 Alterando Dados: {desc_atual}")
                         with st.form(f"form_edicao_{item_id}"):
-                            edit_desc = st.text_input(
-                                "Descrição da Peça:",
-                                value=item.get("descricao") or "",
-                            )
+                            edit_desc = st.text_input("Descrição da Peça:", value=desc_atual)
 
                             c_ed1, c_ed2, c_ed3 = st.columns(3)
                             with c_ed1:
                                 edit_cod = st.text_input(
                                     "Código Original:",
-                                    value=item.get("codigo_original") or "",
+                                    value=texto_seguro(item.get("codigo_original")),
                                 )
                             with c_ed2:
                                 edit_marca = st.text_input(
                                     "Marca:",
-                                    value=item.get("marca") or "",
+                                    value=texto_seguro(item.get("marca")),
                                 )
                             with c_ed3:
                                 edit_ncm = st.text_input(
                                     "NCM:",
-                                    value=item.get("ncm") or "",
+                                    value=texto_seguro(item.get("ncm")),
                                     max_chars=8,
                                 )
 
@@ -149,7 +140,7 @@ with aba_consulta:
                                     step=1,
                                 )
                             with c_ed5:
-                                prat_val = item.get("Prateleira")
+                                prat_val = texto_seguro(item.get("Prateleira"))
                                 fil_val = item.get("Fileira")
                                 idx_prat = (
                                     lista_prateleiras.index(prat_val)
@@ -183,15 +174,15 @@ with aba_consulta:
                             c_b_ed1, c_b_ed2 = st.columns(2)
                             with c_b_ed1:
                                 if st.form_submit_button("💾 Salvar Alterações"):
-                                    if not edit_desc.strip():
+                                    if not texto_seguro(edit_desc):
                                         st.error("A descrição não pode ser vazia.")
                                     else:
                                         supabase.table("estoque").update(
                                             {
-                                                "descricao": edit_desc.strip(),
-                                                "codigo_original": edit_cod.strip(),
-                                                "marca": edit_marca.strip(),
-                                                "ncm": edit_ncm.strip(),
+                                                "descricao": texto_seguro(edit_desc),
+                                                "codigo_original": texto_seguro(edit_cod),
+                                                "marca": texto_seguro(edit_marca),
+                                                "ncm": texto_seguro(edit_ncm),
                                                 "quantidade": int(edit_qtd),
                                                 "Prateleira": edit_prat,
                                                 "Fileira": int(edit_fil),
@@ -206,27 +197,24 @@ with aba_consulta:
                                     st.rerun()
                         st.markdown("---")
 
-                    # MODO VISUALIZAÇÃO
                     else:
-                        titulo_peca = (
-                            f"📦 {item.get('descricao', 'Sem descrição')} — {badge_quantidade(qtd_atual)}"
-                        )
+                        titulo_peca = f"📦 {desc_atual or 'Sem descrição'} — {badge_quantidade(qtd_atual)}"
                         with st.expander(titulo_peca, expanded=False):
                             col_info1, col_info2 = st.columns(2)
                             with col_info1:
                                 st.markdown(
-                                    f"**🔢 Código Original:** {item.get('codigo_original') or 'Não Informado'}"
+                                    f"**🔢 Código Original:** {texto_seguro(item.get('codigo_original')) or 'Não Informado'}"
                                 )
                                 st.markdown(
-                                    f"**🏷️ Marca:** {item.get('marca') or 'Não Informada'}"
+                                    f"**🏷️ Marca:** {texto_seguro(item.get('marca')) or 'Não Informada'}"
                                 )
                             with col_info2:
                                 st.markdown(
-                                    f"**📑 NCM:** {item.get('ncm') or 'Não Cadastrado'}"
+                                    f"**📑 NCM:** {texto_seguro(item.get('ncm')) or 'Não Cadastrado'}"
                                 )
                                 st.markdown(
-                                    f"**📍 Localização:** Prateleira {item.get('Prateleira') or '-'}, "
-                                    f"Fileira {item.get('Fileira') or '-'}"
+                                    f"**📍 Localização:** Prateleira {texto_seguro(item.get('Prateleira')) or '-'}, "
+                                    f"Fileira {texto_seguro(item.get('Fileira')) or '-'}"
                                 )
 
                             c_btn1, c_btn2, c_btn3 = st.columns([1, 1, 6])
@@ -247,9 +235,6 @@ with aba_consulta:
     except Exception as e:
         st.error(f"Erro ao carregar dados do Supabase: {e}")
 
-# ------------------------------------------
-# ABA 2: CADASTRO DE NOVA PEÇA
-# ------------------------------------------
 with aba_cadastro:
     st.subheader("🚀 Inserir Novo Item no Estoque")
 
@@ -299,14 +284,15 @@ with aba_cadastro:
         botao_salvar = st.form_submit_button("💾 Salvar no Sistema")
 
         if botao_salvar:
-            if not descricao.strip():
+            desc_limpa = texto_seguro(descricao)
+            if not desc_limpa:
                 st.error("❌ Erro: Por favor, informe a descrição da peça antes de salvar!")
             else:
                 dados_peca = {
-                    "descricao": descricao.strip(),
-                    "codigo_original": codigo_original.strip(),
-                    "marca": marca.strip(),
-                    "ncm": ncm_peca.strip(),
+                    "descricao": desc_limpa,
+                    "codigo_original": texto_seguro(codigo_original),
+                    "marca": texto_seguro(marca),
+                    "ncm": texto_seguro(ncm_peca),
                     "quantidade": int(quantidade),
                     "Prateleira": prateleira_selecionada,
                     "Fileira": int(fileira_selecionada),
@@ -314,6 +300,6 @@ with aba_cadastro:
 
                 try:
                     supabase.table("estoque").insert(dados_peca).execute()
-                    st.success(f"✔️ '{descricao.strip()}' cadastrado com sucesso!")
+                    st.success(f"✔️ '{desc_limpa}' cadastrado com sucesso!")
                 except Exception as e:
                     st.error(f"Erro ao salvar no banco de dados: {e}")
