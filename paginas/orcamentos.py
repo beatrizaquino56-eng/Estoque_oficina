@@ -22,9 +22,170 @@ supabase = obter_supabase()
 
 
 # ===================================================
-# 🛠️ FUNÇÕES ESPECÍFICAS DE ORÇAMENTOS
+# 🛠️ FUNÇÕES AUXILIARES DE DADOS E BANCO
 # ===================================================
-def agrupar_clientes_unicos(clientes_db):
+def limpar_rotulo_veiculo(texto_veiculo: str) -> str:
+    txt = texto_seguro(texto_veiculo)
+    if txt.lower().startswith("mudança:"):
+        return f"Câmbio:{txt[8:]}".strip()
+    if txt.lower().startswith("mudanca:"):
+        return f"Câmbio:{txt[8:]}".strip()
+    return txt
+
+
+def obter_itens_orcamento(registro: dict) -> list:
+    if not isinstance(registro, dict):
+        return []
+    bruto = registro.get("items")
+    if bruto is None:
+        bruto = registro.get("itens")
+    if isinstance(bruto, list):
+        return bruto
+    return []
+
+
+def obter_total_orcamento(registro: dict) -> float:
+    if not isinstance(registro, dict):
+        return 0.0
+    val = registro.get("total")
+    if val is None:
+        val = registro.get("total_geral")
+    try:
+        return float(val or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def obter_proximo_numero_os(orcamentos_db: list) -> int:
+    maior_id = 0
+    for o in orcamentos_db or []:
+        try:
+            oid = int(o.get("id") or 0)
+            if oid > maior_id:
+                maior_id = oid
+        except (TypeError, ValueError):
+            continue
+    return maior_id + 1
+
+
+def encontrar_os_vinculada_ao_registro(orcamentos_db: list, cli_sel: dict) -> int | None:
+    if not orcamentos_db or not cli_sel:
+        return None
+
+    reg_id = cli_sel.get("id")
+
+    # 1. Prioridade máxima: vínculo exato pelo cliente_id
+    if reg_id is not None:
+        for orc in orcamentos_db:
+            if orc.get("cliente_id") is not None and str(orc.get("cliente_id")) == str(reg_id):
+                try:
+                    return int(orc.get("id"))
+                except (TypeError, ValueError):
+                    pass
+
+    # 2. Fallback para registros antigos sem cliente_id: exige veículo/placa compatível
+    nome_cli = texto_seguro(cli_sel.get("nome_cliente")).lower()
+    doc_cli = "".join(ch for ch in texto_seguro(cli_sel.get("documento") or cli_sel.get("cpf")) if ch.isdigit())
+    tel_cli = "".join(ch for ch in texto_seguro(cli_sel.get("telefone")) if ch.isdigit())
+    veic_cli = limpar_rotulo_veiculo(cli_sel.get("veiculo")).lower()
+    placa_cli = texto_seguro(cli_sel.get("placa")).lower()
+
+    for orc in orcamentos_db:
+        if orc.get("cliente_id") is not None:
+            continue
+        oid = orc.get("id")
+        if oid is None:
+            continue
+        nome_orc = texto_seguro(orc.get("cliente") or orc.get("nome_cliente")).lower()
+        doc_orc = "".join(ch for ch in texto_seguro(orc.get("cpf_cliente")) if ch.isdigit())
+        tel_orc = "".join(ch for ch in texto_seguro(orc.get("telefone") or orc.get("telefone_cliente")) if ch.isdigit())
+        veic_orc = limpar_rotulo_veiculo(orc.get("veiculo") or orc.get("veiculo_cliente")).lower()
+
+        match_pessoa = bool(
+            (doc_cli and doc_orc and doc_cli == doc_orc)
+            or (tel_cli and tel_orc and tel_cli == tel_orc)
+            or (nome_cli and nome_orc and (nome_cli in nome_orc or nome_orc in nome_cli))
+        )
+        match_veic = bool(
+            (veic_cli and veic_orc and (veic_cli in veic_orc or veic_orc in veic_cli))
+            or (placa_cli and veic_orc and placa_cli in veic_orc)
+        )
+
+        if match_pessoa and match_veic:
+            try:
+                return int(oid)
+            except (TypeError, ValueError):
+                return None
+
+    return None
+
+
+def salvar_orcamento_supabase(dados_base: dict) -> bool:
+    payload_principal = {
+        "cliente": dados_base["cliente"],
+        "cpf_cliente": dados_base["cpf_cliente"],
+        "telefone": dados_base["telefone"],
+        "veiculo": dados_base["veiculo"],
+        "total": dados_base["total"],
+        "items": dados_base["items"],
+        "cliente_id": dados_base.get("cliente_id"),
+    }
+
+    try:
+        supabase.table("orcamentos_salvos").insert(payload_principal).execute()
+        return True
+    except Exception as exc_principal:
+        msg = str(exc_principal).lower()
+        payload_alt = dict(payload_principal)
+        if "cliente_id" in msg:
+            payload_alt.pop("cliente_id", None)
+        if "items" in msg:
+            payload_alt.pop("items", None)
+            payload_alt["itens"] = dados_base["items"]
+        if "total" in msg and "total_geral" not in msg:
+            payload_alt.pop("total", None)
+            payload_alt["total_geral"] = dados_base["total"]
+        try:
+            supabase.table("orcamentos_salvos").insert(payload_alt).execute()
+            return True
+        except Exception:
+            raise exc_principal
+
+
+def atualizar_orcamento_supabase(id_orcamento, dados_base: dict) -> bool:
+    payload_principal = {
+        "cliente": dados_base["cliente"],
+        "cpf_cliente": dados_base["cpf_cliente"],
+        "telefone": dados_base["telefone"],
+        "veiculo": dados_base["veiculo"],
+        "total": dados_base["total"],
+        "items": dados_base["items"],
+    }
+    if "cliente_id" in dados_base and dados_base["cliente_id"] is not None:
+        payload_principal["cliente_id"] = dados_base["cliente_id"]
+
+    try:
+        supabase.table("orcamentos_salvos").update(payload_principal).eq("id", id_orcamento).execute()
+        return True
+    except Exception as exc_principal:
+        msg = str(exc_principal).lower()
+        payload_alt = dict(payload_principal)
+        if "cliente_id" in msg:
+            payload_alt.pop("cliente_id", None)
+        if "items" in msg:
+            payload_alt.pop("items", None)
+            payload_alt["itens"] = dados_base["items"]
+        if "total" in msg and "total_geral" not in msg:
+            payload_alt.pop("total", None)
+            payload_alt["total_geral"] = dados_base["total"]
+        try:
+            supabase.table("orcamentos_salvos").update(payload_alt).eq("id", id_orcamento).execute()
+            return True
+        except Exception:
+            raise exc_principal
+
+
+def agrupar_clientes_unicos(clientes_db: list) -> list:
     grupos = {}
     for c in clientes_db:
         nome = texto_seguro(c.get("nome_cliente"))
@@ -41,7 +202,7 @@ def agrupar_clientes_unicos(clientes_db):
                 "documento": doc,
                 "telefone": texto_seguro(c.get("telefone")),
                 "total_entradas": 1,
-                "ultimo_veiculo": texto_seguro(c.get("veiculo")),
+                "ultimo_veiculo": limpar_rotulo_veiculo(c.get("veiculo")),
                 "ultima_placa": texto_seguro(c.get("placa")),
             }
         else:
@@ -183,9 +344,10 @@ def gerar_pdf_orcamento_fpdf(
     if getattr(pdf, "erro_logo", None):
         st.warning(f"Aviso da logo no PDF: {pdf.erro_logo}")
 
+    num_fmt = str(numero_os).strip() if numero_os is not None and str(numero_os).strip() != "" else ""
     titulo_doc = (
-        f"ORDEM DE SERVIÇO / ORÇAMENTO #{numero_os}"
-        if numero_os
+        f"ORDEM DE SERVIÇO / ORÇAMENTO Nº {num_fmt}"
+        if num_fmt
         else "ORDEM DE SERVIÇO / ORÇAMENTO"
     )
     pdf.set_font(pdf.fonte_familia, "B", 13.5)
@@ -207,7 +369,7 @@ def gerar_pdf_orcamento_fpdf(
     pdf.cell(0, 6, pdf.txt(f"  Cliente / Razão Social: {nome or 'Não informado'}"), ln=True)
     pdf.cell(0, 6, pdf.txt(f"  CPF / CNPJ: {cpf if cpf else 'Não informado'}"), ln=True)
     pdf.cell(0, 6, pdf.txt(f"  Telefone: {formatar_telefone(telefone) or 'Não informado'}"), ln=True)
-    pdf.cell(0, 6, pdf.txt(f"  Veículo / Câmbio: {veiculo or 'Não informado'}"), ln=True)
+    pdf.cell(0, 6, pdf.txt(f"  Veículo / Câmbio: {limpar_rotulo_veiculo(veiculo) or 'Não informado'}"), ln=True)
     y_box_fim = pdf.get_y() + 1
 
     pdf.set_draw_color(210, 210, 210)
@@ -227,8 +389,8 @@ def gerar_pdf_orcamento_fpdf(
     for item in lista_itens:
         desc = pdf.txt(item.get("descricao", ""))[:46]
         qtd = item.get("quantidade", 1)
-        val_unit = float(item.get("valor_unitario", 0.0))
-        subtotal = float(item.get("total", float(qtd) * val_unit))
+        val_unit = float(item.get("valor_unitario") or item.get("valor") or 0.0)
+        subtotal = float(item.get("total") if item.get("total") is not None else float(qtd) * val_unit)
 
         pdf.cell(85, 9, pdf.txt(f" {desc}"), 1)
         pdf.cell(20, 9, pdf.txt(str(qtd)), 1, align="C")
@@ -268,6 +430,14 @@ def baixar_estoque_orcamento(lista_itens):
 # ===================================================
 st.title("📋 Gerenciador de Orçamentos")
 
+orcamentos_cache = []
+try:
+    orcamentos_cache = supabase.table("orcamentos_salvos").select("*").order("id", desc=True).execute().data or []
+except Exception:
+    orcamentos_cache = []
+
+proximo_os_sugerido = obter_proximo_numero_os(orcamentos_cache)
+
 aba_novo, aba_gerenciar = st.tabs(["🆕 Novo Orçamento", "🗂️ Gerenciar Orçamentos Salvos"])
 
 # ---------------------------------------------------
@@ -282,10 +452,16 @@ with aba_novo:
     if "logo_upload_ext" not in st.session_state:
         st.session_state.logo_upload_ext = ".png"
 
+    if "cliente_id_vinculado_novo" not in st.session_state:
+        st.session_state["cliente_id_vinculado_novo"] = None
+
     campos_cli = ["nome_n", "cpf_n", "tel_n", "vei_n"]
     for k in campos_cli:
         if k not in st.session_state:
             st.session_state[k] = ""
+
+    if "num_os_novo" not in st.session_state:
+        st.session_state["num_os_novo"] = int(proximo_os_sugerido)
 
     st.subheader("👤 Informações do Cliente / Parceiro")
 
@@ -297,7 +473,7 @@ with aba_novo:
             if clientes_db:
                 modo_vinculo = st.radio(
                     "Como deseja selecionar?",
-                    ["Agrupado por Cliente / Oficina (sem duplicar)", "Todos os registros (veículo/câmbio)"],
+                    ["Todos os registros (veículo / câmbio)", "Agrupado por Cliente / Oficina (sem duplicar)"],
                     horizontal=True,
                     key="modo_vinculo_cli",
                 )
@@ -321,18 +497,24 @@ with aba_novo:
                     chave_sel = f"grupo_{grupo_sel['chave']}" if grupo_sel else None
                     if st.session_state.get("ultimo_cli_vinculado_id") != chave_sel and grupo_sel:
                         st.session_state["ultimo_cli_vinculado_id"] = chave_sel
+                        st.session_state["cliente_id_vinculado_novo"] = None
                         st.session_state["nome_n"] = grupo_sel.get("nome_cliente") or ""
                         st.session_state["cpf_n"] = grupo_sel.get("documento") or ""
                         st.session_state["tel_n"] = grupo_sel.get("telefone") or ""
+                        st.session_state["num_os_novo"] = int(proximo_os_sugerido)
                 else:
                     def formatar_opcao(c):
+                        reg_c_id = c.get("id")
                         nome = texto_seguro(c.get("nome_cliente")) or "Sem nome"
-                        veic = texto_seguro(c.get("veiculo")) or "Sem veiculo"
+                        veic = limpar_rotulo_veiculo(c.get("veiculo")) or "Sem veículo"
                         placa = texto_seguro(c.get("placa"))
-                        return f"{nome} | {veic} ({placa})" if placa else f"{nome} | {veic}"
+                        os_vinculada = encontrar_os_vinculada_ao_registro(orcamentos_cache, c)
+                        os_tag = f" [OS #{os_vinculada}]" if os_vinculada else ""
+                        base = f"#{reg_c_id} | {nome} | {veic} ({placa})" if placa else f"#{reg_c_id} | {nome} | {veic}"
+                        return f"{base}{os_tag}"
 
                     cli_sel = st.selectbox(
-                        "Selecione o registro:",
+                        "Selecione o registro (carro ou câmbio):",
                         options=clientes_db,
                         format_func=formatar_opcao,
                         key="select_cli_orc",
@@ -341,13 +523,22 @@ with aba_novo:
                     id_sel = f"reg_{cli_sel.get('id')}" if cli_sel else None
                     if st.session_state.get("ultimo_cli_vinculado_id") != id_sel and cli_sel:
                         st.session_state["ultimo_cli_vinculado_id"] = id_sel
+                        st.session_state["cliente_id_vinculado_novo"] = cli_sel.get("id")
                         st.session_state["nome_n"] = texto_seguro(cli_sel.get("nome_cliente"))
                         st.session_state["cpf_n"] = texto_seguro(cli_sel.get("documento") or cli_sel.get("cpf"))
                         st.session_state["tel_n"] = texto_seguro(cli_sel.get("telefone"))
 
-                        v_mod = texto_seguro(cli_sel.get("veiculo"))
+                        v_mod = limpar_rotulo_veiculo(cli_sel.get("veiculo"))
                         v_placa = texto_seguro(cli_sel.get("placa"))
                         st.session_state["vei_n"] = f"{v_mod} - Placa: {v_placa}" if (v_mod and v_placa) else v_mod
+
+                        os_existente = encontrar_os_vinculada_ao_registro(orcamentos_cache, cli_sel)
+                        st.session_state["num_os_novo"] = int(os_existente or proximo_os_sugerido)
+
+                    if st.session_state.get("cliente_id_vinculado_novo"):
+                        st.caption(
+                            f"🔗 Vinculado exatamente ao registro **#{st.session_state['cliente_id_vinculado_novo']}** do pátio."
+                        )
             else:
                 st.info("Nenhum cliente ou entrada cadastrada na tabela 'clientes'.")
         except Exception as e:
@@ -355,6 +546,8 @@ with aba_novo:
     else:
         if st.session_state.get("ultimo_cli_vinculado_id") is not None:
             st.session_state["ultimo_cli_vinculado_id"] = None
+        if st.session_state.get("cliente_id_vinculado_novo") is not None:
+            st.session_state["cliente_id_vinculado_novo"] = None
 
     c1, c2 = st.columns(2)
     with c1:
@@ -366,7 +559,7 @@ with aba_novo:
 
     st.divider()
 
-    st.subheader("🛠️ Adicionar Peça do Estoque ou Serviço")
+    st.subheader("🛠️ Adicionar Peça do Estoque ou Serviço / Item Avulso")
 
     pecas_estoque = []
     try:
@@ -432,7 +625,7 @@ with aba_novo:
     col_desc, col_qtd, col_val = st.columns([3, 1, 1])
     with col_desc:
         nova_descricao = st.text_input(
-            "Descrição da Peça ou Serviço",
+            "Descrição da Peça ou Serviço / Avulso",
             value=desc_sugerida if fonte_item == "Peça do Estoque" else "",
             key="desc_n",
         )
@@ -464,7 +657,7 @@ with aba_novo:
         for idx, item in enumerate(st.session_state.itens_orcamento):
             sub = float(item["quantidade"]) * float(item["valor_unitario"])
             total_geral_calculado += sub
-            tag_est = " [Estoque]" if item.get("estoque_id") else " [Serviço/Avulso]"
+            tag_est = " [Estoque]" if item.get("estoque_id") else " [Serviço / Avulso]"
 
             c_t, c_rm = st.columns([5, 1])
             c_t.text(
@@ -483,13 +676,14 @@ with aba_novo:
 
         st.divider()
 
-        st.subheader("💾 Ações do Orçamento")
-        c_cfg1, c_cfg2 = st.columns(2)
+        st.subheader("💾 Ações do Orçamento e PDF")
+        c_cfg1, c_cfg2, c_cfg3 = st.columns(3)
         with c_cfg1:
-            dar_baixa_ao_salvar = st.checkbox(
-                "📉 Dar baixa automática no estoque ao gravar este orçamento",
-                value=True,
-                key="baixa_estoque_novo",
+            numero_os_novo = st.number_input(
+                "Número da OS / Orçamento",
+                min_value=1,
+                step=1,
+                key="num_os_novo",
             )
         with c_cfg2:
             validade_dias_novo = st.number_input(
@@ -499,6 +693,12 @@ with aba_novo:
                 value=10,
                 step=1,
                 key="validade_dias_novo",
+            )
+        with c_cfg3:
+            dar_baixa_ao_salvar = st.checkbox(
+                "📉 Baixa automática no estoque ao gravar",
+                value=True,
+                key="baixa_estoque_novo",
             )
 
         logo_upload = st.file_uploader(
@@ -533,14 +733,15 @@ with aba_novo:
                         ]
 
                         dados_orcamento = {
-                            "nome_cliente": nome_cliente.strip(),
+                            "cliente": nome_cliente.strip(),
                             "cpf_cliente": cpf_cliente.strip() if cpf_cliente.strip() else None,
-                            "telefone_cliente": telefone_cliente.strip() if telefone_cliente.strip() else None,
-                            "veiculo_cliente": veiculo_cliente.strip() if veiculo_cliente.strip() else None,
-                            "itens": itens_limpos,
-                            "total_geral": total_geral_calculado,
+                            "telefone": telefone_cliente.strip() if telefone_cliente.strip() else None,
+                            "veiculo": limpar_rotulo_veiculo(veiculo_cliente) if veiculo_cliente.strip() else None,
+                            "items": itens_limpos,
+                            "total": float(total_geral_calculado),
+                            "cliente_id": st.session_state.get("cliente_id_vinculado_novo"),
                         }
-                        supabase.table("orcamentos_salvos").insert(dados_orcamento).execute()
+                        salvar_orcamento_supabase(dados_orcamento)
                         st.session_state.itens_orcamento = []
                         st.success("✔️ Orçamento gravado com sucesso no banco de dados!")
                         st.rerun()
@@ -557,13 +758,14 @@ with aba_novo:
                 total_geral=total_geral_calculado,
                 logo_bytes=st.session_state.logo_upload_bytes,
                 logo_ext=st.session_state.logo_upload_ext,
+                numero_os=numero_os_novo,
                 dias_validade=validade_dias_novo,
             )
             nome_arq = (nome_cliente or "Cliente").strip().replace(" ", "_")
             st.download_button(
                 label="📥 Baixar Ordem de Serviço (PDF)",
                 data=pdf_bytes,
-                file_name=f"OS_{nome_arq}_{datetime.date.today()}.pdf",
+                file_name=f"OS_{numero_os_novo}_{nome_arq}_{datetime.date.today()}.pdf",
                 mime="application/pdf",
                 key="btn_pdf_n",
             )
@@ -578,15 +780,14 @@ with aba_gerenciar:
     st.subheader("🗂️ Modificar ou Excluir Orçamentos Gravados")
 
     try:
-        res_orcamentos = supabase.table("orcamentos_salvos").select("*").order("id", desc=True).execute()
-        orcamentos_db = res_orcamentos.data or []
+        orcamentos_db = orcamentos_cache
 
         if orcamentos_db:
             def formatar_orcamento_opcao(o):
                 id_o = o.get("id")
-                nome = texto_seguro(o.get("nome_cliente")) or "Sem Nome"
-                veiculo = texto_seguro(o.get("veiculo_cliente")) or "Sem Veículo"
-                total = float(o.get("total_geral") or 0.0)
+                nome = texto_seguro(o.get("cliente") or o.get("nome_cliente")) or "Sem Nome"
+                veiculo = limpar_rotulo_veiculo(o.get("veiculo") or o.get("veiculo_cliente")) or "Sem Veículo"
+                total = obter_total_orcamento(o)
                 return f"OS #{id_o} - {nome} | {veiculo} ({formatar_moeda_br(total)})"
 
             orcamento_selecionado = st.selectbox(
@@ -601,7 +802,7 @@ with aba_gerenciar:
 
                 if st.session_state.get("edit_id") != id_orcamento:
                     st.session_state.edit_id = id_orcamento
-                    st.session_state.itens_edicao = list(orcamento_selecionado.get("itens") or [])
+                    st.session_state.itens_edicao = list(obter_itens_orcamento(orcamento_selecionado))
 
                 st.markdown(f"### ⚙️ Editando Cadastro da OS #{id_orcamento}")
 
@@ -609,7 +810,7 @@ with aba_gerenciar:
                 with col_e1:
                     edit_nome = st.text_input(
                         "Nome ou Razão Social",
-                        value=texto_seguro(orcamento_selecionado.get("nome_cliente")),
+                        value=texto_seguro(orcamento_selecionado.get("cliente") or orcamento_selecionado.get("nome_cliente")),
                         key="edit_nome_f",
                     )
                     edit_cpf = st.text_input(
@@ -620,12 +821,12 @@ with aba_gerenciar:
                 with col_e2:
                     edit_telefone = st.text_input(
                         "Telefone",
-                        value=texto_seguro(orcamento_selecionado.get("telefone_cliente")),
+                        value=texto_seguro(orcamento_selecionado.get("telefone") or orcamento_selecionado.get("telefone_cliente")),
                         key="edit_tel_f",
                     )
                     edit_veiculo = st.text_input(
                         "Veículo / Modelo do Câmbio",
-                        value=texto_seguro(orcamento_selecionado.get("veiculo_cliente")),
+                        value=limpar_rotulo_veiculo(orcamento_selecionado.get("veiculo") or orcamento_selecionado.get("veiculo_cliente")),
                         key="edit_vei_f",
                     )
 
@@ -633,7 +834,7 @@ with aba_gerenciar:
 
                 col_col_d, col_col_q, col_col_v = st.columns([3, 1, 1])
                 with col_col_d:
-                    add_edit_desc = st.text_input("Adicionar nova peça/serviço:", key="add_edit_desc_f")
+                    add_edit_desc = st.text_input("Adicionar nova peça / serviço:", key="add_edit_desc_f")
                 with col_col_q:
                     add_edit_qtd = st.number_input("Qtd:", min_value=1, value=1, step=1, key="add_edit_qtd_f")
                 with col_col_v:
@@ -654,13 +855,15 @@ with aba_gerenciar:
                 st.write("**Lista Atual de Itens:**")
 
                 for idx, item in enumerate(st.session_state.itens_edicao):
-                    sub_total = float(item.get("quantidade", 1)) * float(item.get("valor_unitario", 0.0))
+                    qtd_it = int(item.get("quantidade", 1))
+                    val_it = float(item.get("valor_unitario") or item.get("valor") or 0.0)
+                    sub_total = float(item.get("total") if item.get("total") is not None else qtd_it * val_it)
                     total_edicao_calculado += sub_total
 
                     c_text, c_btn = st.columns([4, 1])
                     c_text.text(
-                        f"- {item.get('quantidade')}x {item.get('descricao')} | "
-                        f"{formatar_moeda_br(item.get('valor_unitario', 0.0))} "
+                        f"- {qtd_it}x {item.get('descricao')} | "
+                        f"{formatar_moeda_br(val_it)} "
                         f"(Total: {formatar_moeda_br(sub_total)})"
                     )
                     if c_btn.button("❌ Remover", key=f"del_item_edit_{idx}"):
@@ -675,15 +878,30 @@ with aba_gerenciar:
                 with c_atualizar:
                     if st.button("🔄 Gravar Alterações (Modificar)", key="btn_update_db"):
                         try:
+                            itens_atualizados = [
+                                {
+                                    "descricao": texto_seguro(it.get("descricao")),
+                                    "quantidade": int(it.get("quantidade", 1)),
+                                    "valor_unitario": float(it.get("valor_unitario") or it.get("valor") or 0.0),
+                                    "total": float(
+                                        it.get("total")
+                                        if it.get("total") is not None
+                                        else int(it.get("quantidade", 1))
+                                        * float(it.get("valor_unitario") or it.get("valor") or 0.0)
+                                    ),
+                                }
+                                for it in st.session_state.itens_edicao
+                            ]
                             dados_atualizados = {
-                                "nome_cliente": edit_nome.strip(),
+                                "cliente": edit_nome.strip(),
                                 "cpf_cliente": edit_cpf.strip() if edit_cpf.strip() else None,
-                                "telefone_cliente": edit_telefone.strip() if edit_telefone.strip() else None,
-                                "veiculo_cliente": edit_veiculo.strip() if edit_veiculo.strip() else None,
-                                "itens": st.session_state.itens_edicao,
-                                "total_geral": total_edicao_calculado,
+                                "telefone": edit_telefone.strip() if edit_telefone.strip() else None,
+                                "veiculo": limpar_rotulo_veiculo(edit_veiculo) if edit_veiculo.strip() else None,
+                                "items": itens_atualizados,
+                                "total": float(total_edicao_calculado),
+                                "cliente_id": orcamento_selecionado.get("cliente_id"),
                             }
-                            supabase.table("orcamentos_salvos").update(dados_atualizados).eq("id", id_orcamento).execute()
+                            atualizar_orcamento_supabase(id_orcamento, dados_atualizados)
                             st.success(f"✔️ Orçamento da OS #{id_orcamento} foi ATUALIZADO com sucesso!")
                             st.rerun()
                         except Exception as error:

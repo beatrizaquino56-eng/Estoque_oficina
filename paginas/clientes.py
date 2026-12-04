@@ -24,6 +24,57 @@ def buscar_clientes_cadastrados():
     return resp.data or []
 
 
+def buscar_orcamentos_salvos():
+    try:
+        resp = supabase.table("orcamentos_salvos").select("*").order("id", desc=True).execute()
+        return resp.data or []
+    except Exception:
+        return []
+
+
+def filtrar_orcamentos_do_registro(orcamentos_db: list, row: dict) -> list:
+    if not orcamentos_db:
+        return []
+
+    reg_id = row.get("id")
+    nome_cli = texto_seguro(row.get("nome_cliente")).lower()
+    doc_cli = apenas_digitos(row.get("documento") or row.get("cpf"))
+    tel_cli = apenas_digitos(row.get("telefone"))
+    veic_cli = texto_seguro(row.get("veiculo")).lower()
+    placa_cli = texto_seguro(row.get("placa")).lower()
+
+    correspondentes = []
+    for orc in orcamentos_db:
+        orc_cliente_id = orc.get("cliente_id")
+
+        # 1. Vínculo exato pelo ID do registro (não mistura veículos do mesmo cliente)
+        if orc_cliente_id is not None:
+            if reg_id is not None and str(orc_cliente_id) == str(reg_id):
+                correspondentes.append(orc)
+            continue
+
+        # 2. Fallback apenas para orçamentos antigos sem cliente_id: exige pessoa + veículo/placa
+        nome_orc = texto_seguro(orc.get("cliente") or orc.get("nome_cliente")).lower()
+        doc_orc = apenas_digitos(orc.get("cpf_cliente"))
+        tel_orc = apenas_digitos(orc.get("telefone") or orc.get("telefone_cliente"))
+        veic_orc = texto_seguro(orc.get("veiculo") or orc.get("veiculo_cliente")).lower()
+
+        match_pessoa = bool(
+            (doc_cli and doc_orc and doc_cli == doc_orc)
+            or (tel_cli and tel_orc and tel_cli == tel_orc)
+            or (nome_cli and nome_orc and (nome_cli in nome_orc or nome_orc in nome_cli))
+        )
+        match_veic = bool(
+            (veic_cli and veic_orc and (veic_cli in veic_orc or veic_orc in veic_cli))
+            or (placa_cli and veic_orc and placa_cli in veic_orc)
+        )
+
+        if match_pessoa and match_veic:
+            correspondentes.append(orc)
+
+    return correspondentes
+
+
 if "id_editar_cliente" not in st.session_state:
     st.session_state.id_editar_cliente = None
 
@@ -224,13 +275,15 @@ with aba_patio:
 
     try:
         dados_lista = buscar_clientes_cadastrados()
+        orcamentos_salvos_db = buscar_orcamentos_salvos()
         df = pd.DataFrame(dados_lista)
 
         if not df.empty:
             c_b1, c_b2, c_b3 = st.columns([2, 1, 1])
             with c_b1:
                 busca = st.text_input(
-                    "🔍 Buscar por Nome/Razão Social, CPF/CNPJ, Placa ou Câmbio:",
+                    "🔍 Buscar por Nº da OS, Nome/Razão Social, CPF/CNPJ, Placa ou Câmbio:",
+                    placeholder="Ex: OS #2, 2, João, Strada, ABC1D23...",
                     key="busca_cli",
                 )
             with c_b2:
@@ -242,29 +295,29 @@ with aba_patio:
                     key="filtro_status_cli",
                 )
 
-            termo = texto_seguro(busca)
+            termo = texto_seguro(busca).lower()
             if termo:
-                mask = (
-                    df.get("nome_cliente", pd.Series(dtype=str))
-                    .apply(texto_seguro)
-                    .str.contains(termo, case=False, na=False)
-                    | df.get("cpf", pd.Series(dtype=str))
-                    .apply(texto_seguro)
-                    .str.contains(termo, case=False, na=False)
-                    | df.get("documento", pd.Series(dtype=str))
-                    .apply(texto_seguro)
-                    .str.contains(termo, case=False, na=False)
-                    | df.get("placa", pd.Series(dtype=str))
-                    .apply(texto_seguro)
-                    .str.contains(termo, case=False, na=False)
-                    | df.get("veiculo", pd.Series(dtype=str))
-                    .apply(texto_seguro)
-                    .str.contains(termo, case=False, na=False)
-                    | df.get("modelo_cambio", pd.Series(dtype=str))
-                    .apply(texto_seguro)
-                    .str.contains(termo, case=False, na=False)
-                )
-                df = df[mask]
+                termo_limpo_os = termo.replace("os", "").replace("#", "").strip()
+                ids_filtrados = []
+                for _, r in df.iterrows():
+                    r_dict = r.to_dict()
+                    orcs_r = filtrar_orcamentos_do_registro(orcamentos_salvos_db, r_dict)
+                    os_matches = any(
+                        (termo in f"os #{str(o.get('id') or '').lower()}")
+                        or (termo_limpo_os and str(o.get("id") or "").lower() == termo_limpo_os)
+                        for o in orcs_r
+                    )
+                    texto_match = (
+                        termo in texto_seguro(r.get("nome_cliente")).lower()
+                        or termo in texto_seguro(r.get("cpf")).lower()
+                        or termo in texto_seguro(r.get("documento")).lower()
+                        or termo in texto_seguro(r.get("placa")).lower()
+                        or termo in texto_seguro(r.get("veiculo")).lower()
+                        or termo in texto_seguro(r.get("modelo_cambio")).lower()
+                    )
+                    if os_matches or texto_match:
+                        ids_filtrados.append(r["id"])
+                df = df[df["id"].isin(ids_filtrados)]
 
             if filtro_tipo != "Todos":
                 if "tipo_entrada" in df.columns:
@@ -380,10 +433,15 @@ with aba_patio:
                         st.markdown("---")
 
                     else:
+                        orcs_vinculados = filtrar_orcamentos_do_registro(orcamentos_salvos_db, row.to_dict())
+                        numeros_os_txt = ", ".join(
+                            f"OS #{o.get('id')}" for o in orcs_vinculados if o.get("id") is not None
+                        )
+                        badge_orc = f" | 🧾 {numeros_os_txt}" if numeros_os_txt else ""
                         titulo_exp = f"{cor_status} [{tipo_atual}] {veiculo_atual}"
                         if tipo_atual == "Carro" and placa_atual:
                             titulo_exp += f" — Placa: {placa_atual}"
-                        titulo_exp += f" ({nome_atual})"
+                        titulo_exp += f" ({nome_atual}){badge_orc}"
 
                         with st.expander(titulo_exp, expanded=False):
                             st.markdown(
@@ -398,6 +456,32 @@ with aba_patio:
                                 f"**📌 Status:** `{status_atual}`"
                             )
                             st.markdown(f"**🛠️ Defeito / Observações:** {defeito_atual or 'Não informado'}")
+
+                            st.markdown("**🧾 Orçamentos Salvos Vinculados:**")
+                            if orcs_vinculados:
+                                for orc in orcs_vinculados:
+                                    oid = orc.get("id")
+                                    ototal = float(
+                                        orc.get("total")
+                                        if orc.get("total") is not None
+                                        else (orc.get("total_geral") or 0.0)
+                                    )
+                                    oveic = texto_seguro(orc.get("veiculo") or orc.get("veiculo_cliente"))
+                                    oitems = (
+                                        orc.get("items")
+                                        if orc.get("items") is not None
+                                        else (orc.get("itens") or [])
+                                    )
+                                    resumo_itens = ", ".join(
+                                        f"{it.get('quantidade', 1)}x {texto_seguro(it.get('descricao'))}"
+                                        for it in (oitems if isinstance(oitems, list) else [])
+                                    )
+                                    st.markdown(
+                                        f"- **OS #{oid}** ({oveic or 'Sem veículo'}): **{formatar_moeda_br(ototal)}**"
+                                        + (f" — *{resumo_itens}*" if resumo_itens else "")
+                                    )
+                            else:
+                                st.caption("Nenhum orçamento salvo vinculado a este registro até o momento.")
 
                             b1, b2, b3 = st.columns([1, 1, 4])
                             with b1:
